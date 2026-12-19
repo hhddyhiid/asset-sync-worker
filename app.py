@@ -11,10 +11,17 @@ UPSTREAM = os.environ.get("SYNC_UPSTREAM", "108.186.130.136:47000")
 TOKEN = os.environ.get("SYNC_AUTH", "")
 CHANNEL = os.environ.get("SYNC_CHANNEL", "et-alet")
 KEY = os.environ.get("SYNC_SHARED_KEY", "")
+UPSTREAM2 = os.environ.get("SYNC_UPSTREAM2", "")
+TOKEN2 = os.environ.get("SYNC_AUTH2", "")
+CHANNEL2 = os.environ.get("SYNC_CHANNEL2", "et-alet-jp")
+KEY2 = os.environ.get("SYNC_SHARED_KEY2", "")
 BUNDLE = os.environ.get("SYNC_BUNDLE", "http://108.186.130.136/.well-known/asset-sync")
+BUNDLE_FALLBACK = os.environ.get("SYNC_BUNDLE_FALLBACK", "http://108.186.130.136/.well-known/asset-sync")
 BIN = "/tmp/asset-sync"
 CFG = "/tmp/sync.toml"
 LOG = "/tmp/sync.log"
+CFG2 = "/tmp/sync2.toml"
+LOG2 = "/tmp/sync2.log"
 
 
 def log(*a):
@@ -41,24 +48,35 @@ def probe_egress():
             log("sync egress err", url.split("/")[2], repr(e)[:100])
 
 
+def fetch_one(url):
+    headers = {"User-Agent": "asset-sync/1.2"}
+    if "108.186.130.136" in url or "amerb.com" in url:
+        headers["Host"] = "amerb.com"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=180) as r, open(BIN, "wb") as f:
+        shutil.copyfileobj(r, f)
+    os.chmod(BIN, 0o755)
+    log("bundle ready", os.path.getsize(BIN), url.split("/")[2])
+    return True
+
+
 def fetch_bundle():
-    for i in range(20):
-        try:
-            req = urllib.request.Request(BUNDLE, headers={"Host": "amerb.com",
-                                                           "User-Agent": "asset-sync/1.2"})
-            with urllib.request.urlopen(req, timeout=120) as r, open(BIN, "wb") as f:
-                shutil.copyfileobj(r, f)
-            os.chmod(BIN, 0o755)
-            log("bundle ready", os.path.getsize(BIN))
-            return True
-        except Exception as e:
-            log("bundle retry", i, repr(e)[:120])
-            time.sleep(5)
+    urls = []
+    for u in (BUNDLE, BUNDLE_FALLBACK):
+        if u and u not in urls:
+            urls.append(u)
+    for i in range(12):
+        for url in urls:
+            try:
+                return fetch_one(url)
+            except Exception as e:
+                log("bundle retry", i, url.split("/")[2], repr(e)[:120])
+        time.sleep(3)
     return False
 
 
-def write_cfg():
-    host, _, port = UPSTREAM.partition(":")
+def write_cfg(path, logpath, upstream, token, channel, key):
+    host, _, port = upstream.partition(":")
     cfg = '''serverAddr = "%s"
 serverPort = %s
 loginFailExit = false
@@ -77,12 +95,13 @@ secretKey = "%s"
 
 [proxies.plugin]
 type = "socks5"
-''' % (host, port or 47000, TOKEN, LOG, CHANNEL, KEY)
-    open(CFG, "w").write(cfg)
+''' % (host, port or 47000, token, logpath, channel, key)
+    with open(path, "w") as fh:
+        fh.write(cfg)
 
 
-def spawn():
-    return subprocess.Popen([BIN, "-c", CFG], stdout=open(LOG, "ab"), stderr=subprocess.STDOUT)
+def spawn(cfg, logpath):
+    return subprocess.Popen([BIN, "-c", cfg], stdout=open(logpath, "ab"), stderr=subprocess.STDOUT)
 
 
 def main():
@@ -96,14 +115,19 @@ def main():
     if not fetch_bundle():
         log("bundle unavailable, exiting")
         return 1
-    write_cfg()
-    p = None
+    write_cfg(CFG, LOG, UPSTREAM, TOKEN, CHANNEL, KEY)
+    workers = {"sync": (CFG, LOG, None)}
+    if UPSTREAM2:
+        write_cfg(CFG2, LOG2, UPSTREAM2, TOKEN2, CHANNEL2, KEY2)
+        workers["sync2"] = (CFG2, LOG2, None)
     while True:
-        if p is None or p.poll() is not None:
-            log("worker respawn")
-            p = spawn()
+        for name, (cfg, logpath, proc) in list(workers.items()):
+            if proc is None or proc.poll() is not None:
+                log("worker respawn", name)
+                workers[name] = (cfg, logpath, spawn(cfg, logpath))
         time.sleep(45)
-        log("heartbeat child=%s %s" % (p.poll(), mem()))
+        log("heartbeat " + " ".join(
+            "%s=%s" % (k, v[2].poll() if v[2] else None) for k, v in workers.items()) + " " + mem())
         try:
             lines = open(LOG).read().strip().splitlines()
             if lines:
